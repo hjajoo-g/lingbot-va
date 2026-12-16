@@ -1,9 +1,15 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 import argparse
+import math
 import os
+import statistics
 import sys
+import time
 from pathlib import Path
-import wandb
+try:
+    import wandb
+except ImportError:
+    wandb = None
 
 import torch
 import torch.distributed as dist
@@ -30,6 +36,7 @@ from distributed.util import (
     dist_max
 )
 from einops import rearrange
+from modules.model import FlexAttnFunc
 from modules.utils import (
     load_transformer,
 )
@@ -50,6 +57,8 @@ import gc
 class Trainer:
     def __init__(self, config):
         if config.enable_wandb and config.rank == 0:
+            if wandb is None:
+                raise ImportError("wandb is required when enable_wandb=True")
             wandb.login(host=os.environ['WANDB_BASE_URL'], key=os.environ['WANDB_API_KEY'])
             self.wandb = wandb
             self.wandb.init(
@@ -141,7 +150,8 @@ class Trainer:
         self.train_scheduler_action.set_timesteps(1000, training=True)
 
         self.save_dir = Path(config.save_root) / "checkpoints"
-        self.save_dir.mkdir(parents=True, exist_ok=True)
+        if config.save_interval > 0:
+            self.save_dir.mkdir(parents=True, exist_ok=True)
 
         self.gradient_accumulation_steps = getattr(config, 'gradient_accumulation_steps', 1)
         self.train_loader_iter = None
@@ -217,8 +227,60 @@ class Trainer:
         )
 
     @torch.no_grad()
+    def _apply_pack_seq_len(self, batch_dict):
+        """Enforce PACK_SEQ_LEN (total concatenated noisy+clean tokens) per sample."""
+        pack_seq_len = getattr(self.config, 'pack_seq_len', None)
+        pack_mode = getattr(self.config, 'pack_mode', 'native')
+        latents = batch_dict['latents']
+        actions = batch_dict['actions']
+        actions_mask = batch_dict['actions_mask']
+
+        B, _, L_F, L_H, L_W = latents.shape
+        _, _, A_F, A_H, A_W = actions.shape
+        patch_f, patch_h, patch_w = self.patch_size
+        if patch_f != 1:
+            raise ValueError(f"Expected patch_f == 1 for temporal packing, got {patch_f}")
+        if L_F != A_F:
+            raise ValueError(f"Latent frames ({L_F}) != action frames ({A_F})")
+
+        toks_per_frame = 2 * B * ((L_H // patch_h) * (L_W // patch_w) + A_H * A_W)
+        if pack_seq_len is not None and pack_mode != 'native':
+            max_frames = pack_seq_len // toks_per_frame
+            if max_frames < 1:
+                raise ValueError(
+                    f"pack_seq_len={pack_seq_len} is smaller than 1 frame ({toks_per_frame} tokens)"
+                )
+            if pack_mode == 'tile':
+                if L_F < max_frames:
+                    reps = (max_frames + L_F - 1) // L_F
+                    latents = latents.repeat(1, 1, reps, 1, 1)[:, :, :max_frames]
+                    actions = actions.repeat(1, 1, reps, 1, 1)[:, :, :max_frames]
+                    actions_mask = actions_mask.repeat(1, 1, reps, 1, 1)[:, :, :max_frames]
+                elif L_F > max_frames:
+                    latents = latents[:, :, :max_frames]
+                    actions = actions[:, :, :max_frames]
+                    actions_mask = actions_mask[:, :, :max_frames]
+            elif pack_mode == 'pad':
+                if L_F > max_frames:
+                    latents = latents[:, :, :max_frames]
+                    actions = actions[:, :, :max_frames]
+                    actions_mask = actions_mask[:, :, :max_frames]
+            else:
+                raise ValueError(f"Unknown pack_mode={pack_mode}")
+            batch_dict['latents'] = latents
+            batch_dict['actions'] = actions
+            batch_dict['actions_mask'] = actions_mask
+
+        active_tokens = latents.shape[2] * toks_per_frame
+        use_pack = pack_seq_len is not None and pack_mode in ('tile', 'pad')
+        target_tokens = pack_seq_len if use_pack else active_tokens
+        aligned_tokens = ((target_tokens + 127) // 128) * 128
+        return active_tokens, aligned_tokens, (pack_seq_len if use_pack else None)
+
+    @torch.no_grad()
     def _prepare_input_dict(self, batch_dict):
         """Prepare input dict following infer code pattern from wan_va_server.py."""
+        active_tokens, aligned_tokens, effective_pack_seq_len = self._apply_pack_seq_len(batch_dict)
         # Generate grid_id following infer code (no batch dimension yet)
         # For action mode: get_mesh_id(shape[-3], shape[-2], shape[-1], t=1, f_w=1, f_shift, action=True)
         latent_dict = self._add_noise(
@@ -239,11 +301,21 @@ class Trainer:
         action_dict['text_emb'] = batch_dict['text_emb']
         action_dict['actions_mask'] = batch_dict['actions_mask']
 
+        chunk_size = torch.randint(1, 5, (1,)).item()
+        window_size = torch.randint(4, 65, (1,)).item()
+        if getattr(self.config, 'sync_mask', False) and dist.is_initialized():
+            mask_params = torch.tensor([chunk_size, window_size], device=self.device, dtype=torch.int64)
+            dist.broadcast(mask_params, src=0)
+            chunk_size, window_size = int(mask_params[0].item()), int(mask_params[1].item())
+
         input_dict = {
             'latent_dict': latent_dict,
             'action_dict': action_dict,
-            'chunk_size': torch.randint(1, 5, (1,)).item(),
-            'window_size': torch.randint(4, 65, (1,)).item(),
+            'chunk_size': chunk_size,
+            'window_size': window_size,
+            'pack_seq_len': effective_pack_seq_len,
+            '_active_tokens': active_tokens,
+            '_aligned_tokens': aligned_tokens,
         }
         return input_dict
 
@@ -312,7 +384,23 @@ class Trainer:
 
         loss.backward()
 
-        losses = {'latent_loss': latent_loss.detach(), 'action_loss': action_loss.detach()}
+        losses = {
+            'latent_loss': latent_loss.detach(),
+            'action_loss': action_loss.detach(),
+            'active_tokens': input_dict['_active_tokens'],
+            'aligned_tokens': input_dict['_aligned_tokens'],
+            'chunk_size': input_dict['chunk_size'],
+            'window_size': input_dict['window_size'],
+        }
+        if getattr(self.config, 'benchmark', False) and FlexAttnFunc.attention_mask is not None:
+            try:
+                losses['attn_density'] = max(
+                    0.0, 1.0 - float(FlexAttnFunc.attention_mask.sparsity()) / 100.0
+                )
+            except Exception:
+                losses['attn_density'] = -1.0
+        else:
+            losses['attn_density'] = 1.0
         
         # Only update weights after accumulating gradients
         if should_sync:
@@ -419,6 +507,25 @@ class Trainer:
         if dist.is_initialized():
             dist.barrier()
 
+    def _estimate_step_flops(self, aligned_tokens, active_tokens, attn_density):
+        """Estimate per-GPU forward+backward model FLOPs (excluding AC recompute)."""
+        cfg = self.transformer.config
+        num_layers = cfg.num_layers
+        hidden_dim = cfg.num_attention_heads * cfg.attention_head_dim
+        ffn_dim = cfg.ffn_dim
+        # Per block: attn1 (Q,K,V,O) + attn2 (Q,O) + 2-linear GELU FFN
+        linear_params = num_layers * (6 * hidden_dim * hidden_dim + 2 * hidden_dim * ffn_dim)
+        linear_flops_pad = 6.0 * linear_params * aligned_tokens
+        linear_flops_active = 6.0 * linear_params * active_tokens
+        density = attn_density if attn_density >= 0.0 else 0.0
+        # Standard 12 * L * S^2 * D * density for fwd+bwd sparse self-attention
+        self_attn_flops = 12.0 * num_layers * (aligned_tokens ** 2) * hidden_dim * density
+        cross_attn_flops = 12.0 * num_layers * aligned_tokens * 512.0 * hidden_dim
+        return (
+            linear_flops_pad + self_attn_flops + cross_attn_flops,
+            linear_flops_active + self_attn_flops + cross_attn_flops,
+        )
+
     def train(self):
         """Main training loop - train by steps instead of epochs."""
         logger.info(f"Starting training for {self.config.num_steps} steps...")
@@ -427,26 +534,63 @@ class Trainer:
         progress_bar = tqdm(
             total=self.config.num_steps,
             desc="Training",
-            disable=(self.config.rank != 0),
+            disable=(self.config.rank != 0 or getattr(self.config, 'benchmark', False)),
             leave=True,
             dynamic_ncols=True,
             initial=self.step
         )
 
+        benchmark = getattr(self.config, 'benchmark', False)
+        bench_warmup = getattr(self.config, 'bench_warmup_steps', 5)
+        step_times = []
+        data_times = []
+        flops_pad_list = []
+        flops_active_list = []
+        active_tok_list = []
+        aligned_tok_list = []
+        density_list = []
+
         self.optimizer.zero_grad()
         accumulated_latent_losses = []
         accumulated_action_losses = []
+        acc_active_tokens = 0
+        acc_aligned_tokens = 0
+        acc_flops_pad = 0.0
+        acc_flops_active = 0.0
+        acc_density = []
+        acc_data_time = 0.0
         step_in_accumulation = 0
+        step_start_time = None
 
         while self.step < self.config.num_steps:
+            if benchmark and step_in_accumulation == 0:
+                if self.step == bench_warmup:
+                    torch.cuda.reset_peak_memory_stats(self.device)
+                if dist.is_initialized():
+                    dist.barrier()
+                torch.cuda.synchronize(self.device)
+                step_start_time = time.perf_counter()
+
+            data_t0 = time.perf_counter() if benchmark else 0.0
             # Get next batch (handles epoch reset automatically)
             batch = self._get_next_batch()
-            
+            if benchmark:
+                acc_data_time += time.perf_counter() - data_t0
+
             losses = self._train_step(batch, step_in_accumulation)
-            
+
             # Accumulate losses for logging
             accumulated_latent_losses.append(losses['latent_loss'])
             accumulated_action_losses.append(losses['action_loss'])
+            if benchmark:
+                acc_active_tokens += losses['active_tokens']
+                acc_aligned_tokens += losses['aligned_tokens']
+                acc_density.append(losses['attn_density'])
+                fp, fa = self._estimate_step_flops(
+                    losses['aligned_tokens'], losses['active_tokens'], losses['attn_density']
+                )
+                acc_flops_pad += fp
+                acc_flops_active += fa
             step_in_accumulation += 1
 
             # Log and checkpoint when optimizer steps
@@ -459,26 +603,78 @@ class Trainer:
                 max_latent_loss_show = dist_max(torch.stack(accumulated_latent_losses).sum()).detach().cpu().item()
                 max_action_loss_show = dist_max(torch.stack(accumulated_action_losses).sum()).detach().cpu().item()
 
+                torch.cuda.synchronize(self.device)
+                if benchmark:
+                    if dist.is_initialized():
+                        dist.barrier()
+                    step_dt = time.perf_counter() - step_start_time
+                    mean_active = dist_mean(
+                        torch.tensor(float(acc_active_tokens), device=self.device)
+                    ).item()
+                    mean_aligned = dist_mean(
+                        torch.tensor(float(acc_aligned_tokens), device=self.device)
+                    ).item()
+                    mean_density = dist_mean(
+                        torch.tensor(sum(acc_density) / max(1, len(acc_density)), device=self.device)
+                    ).item()
+                    mean_fp = dist_mean(torch.tensor(acc_flops_pad, device=self.device)).item()
+                    mean_fa = dist_mean(torch.tensor(acc_flops_active, device=self.device)).item()
+                    peak_alloc_gb = torch.cuda.max_memory_allocated(self.device) / (1024 ** 3)
+                    peak_res_gb = torch.cuda.max_memory_reserved(self.device) / (1024 ** 3)
+                    total_norm_val = float(losses['total_norm'].item())
+                    if not (math.isfinite(latent_loss_show) and math.isfinite(action_loss_show)):
+                        logger.warning(
+                            f"Non-finite loss at step {self.step}: "
+                            f"latent={latent_loss_show}, action={action_loss_show}, grad_norm={total_norm_val}"
+                        )
+                    if self.step >= bench_warmup:
+                        step_times.append(step_dt)
+                        data_times.append(acc_data_time)
+                        flops_pad_list.append(mean_fp)
+                        flops_active_list.append(mean_fa)
+                        active_tok_list.append(mean_active)
+                        aligned_tok_list.append(mean_aligned)
+                        density_list.append(mean_density)
+                    if self.config.rank == 0:
+                        phase = "WARMUP" if self.step < bench_warmup else "MEASURED"
+                        logger.info(
+                            f"[{phase}] step={self.step:03d} dt={step_dt:.4f}s data={acc_data_time:.4f}s "
+                            f"tok_act={mean_active:.0f} tok_pad={mean_aligned:.0f} "
+                            f"chunk={losses['chunk_size']} win={losses['window_size']} "
+                            f"dens={mean_density:.4f} "
+                            f"tflops={mean_fp / step_dt / 1e12:.1f} "
+                            f"tflops_act={mean_fa / step_dt / 1e12:.1f} "
+                            f"loss_v={latent_loss_show:.4f} loss_a={action_loss_show:.4f} "
+                            f"gnorm={total_norm_val:.2f} "
+                            f"mem={peak_alloc_gb:.1f}/{peak_res_gb:.1f}GB"
+                        )
+
                 # Clear accumulated losses
                 accumulated_latent_losses = []
                 accumulated_action_losses = []
+                acc_active_tokens = 0
+                acc_aligned_tokens = 0
+                acc_flops_pad = 0.0
+                acc_flops_active = 0.0
+                acc_density = []
+                acc_data_time = 0.0
                 step_in_accumulation = 0
 
-                torch.cuda.synchronize()
-                if self.step % self.config.gc_interval == 0:
+                if self.config.gc_interval > 0 and self.step % self.config.gc_interval == 0:
                     torch.cuda.empty_cache()
                     gc.collect()
 
                 if self.config.rank == 0:
                     total_norm = losses['total_norm']
-                    progress_bar.n += 1
-                    progress_bar.set_postfix({
-                        'latent_loss': f'{latent_loss_show:.4f}',
-                        'action_loss': f'{action_loss_show:.4f}',
-                        'step': self.step,
-                        'grad_norm': f'{total_norm.item():.2f}',
-                        'lr': f'{lr:.2e}'
-                    })
+                    if not benchmark:
+                        progress_bar.n += 1
+                        progress_bar.set_postfix({
+                            'latent_loss': f'{latent_loss_show:.4f}',
+                            'action_loss': f'{action_loss_show:.4f}',
+                            'step': self.step,
+                            'grad_norm': f'{total_norm.item():.2f}',
+                            'lr': f'{lr:.2e}'
+                        })
                     if self.config.enable_wandb:
                         self.wandb.log({
                             'loss_metrics/global_avg_video_loss': latent_loss_show,
@@ -491,7 +687,7 @@ class Trainer:
                 
                 self.step += 1
                 
-                if self.step % self.config.save_interval == 0:
+                if self.config.save_interval > 0 and self.step % self.config.save_interval == 0:
                     if self.config.rank == 0:
                         logger.info(f"Starting save model at step {self.step}")
                     self.save_checkpoint()
@@ -500,6 +696,53 @@ class Trainer:
                 dist.barrier()
 
         progress_bar.close()
+        if benchmark and step_times:
+            sorted_dt = sorted(step_times)
+            mean_dt = statistics.mean(step_times)
+            med_dt = statistics.median(step_times)
+            p90_dt = sorted_dt[min(len(sorted_dt) - 1, int(math.ceil(0.9 * len(sorted_dt))) - 1)]
+            mean_data_dt = statistics.mean(data_times)
+            mean_fp = statistics.mean(flops_pad_list)
+            mean_fa = statistics.mean(flops_active_list)
+            mean_active = statistics.mean(active_tok_list)
+            mean_aligned = statistics.mean(aligned_tok_list)
+            mean_density = statistics.mean(density_list)
+            max_alloc_gb = dist_max(
+                torch.tensor(torch.cuda.max_memory_allocated(self.device) / (1024 ** 3), device=self.device)
+            ).item()
+            max_res_gb = dist_max(
+                torch.tensor(torch.cuda.max_memory_reserved(self.device) / (1024 ** 3), device=self.device)
+            ).item()
+            gbs = self.config.batch_size * self.gradient_accumulation_steps * self.config.world_size
+            tflops_pad = (mean_fp / mean_dt) / 1e12
+            tflops_act = (mean_fa / mean_dt) / 1e12
+            tok_pad_s = mean_aligned / mean_dt
+            tok_act_s = mean_active / mean_dt
+            pack_mode = getattr(self.config, 'pack_mode', 'native')
+            if self.config.rank == 0:
+                print(
+                    f"UBENCH_METRICS "
+                    f"step_time={mean_dt:.6f} "
+                    f"step_time_median={med_dt:.6f} "
+                    f"step_time_p90={p90_dt:.6f} "
+                    f"step_time_min={sorted_dt[0]:.6f} "
+                    f"step_time_max={sorted_dt[-1]:.6f} "
+                    f"data_time={mean_data_dt:.6f} "
+                    f"tflops_per_second_per_chip={tflops_pad:.4f} "
+                    f"tflops_active_per_second_per_chip={tflops_act:.4f} "
+                    f"tokens_per_second_per_chip={tok_pad_s:.2f} "
+                    f"tokens_active_per_second_per_chip={tok_act_s:.2f} "
+                    f"peak_mem_alloc_gb={max_alloc_gb:.3f} "
+                    f"peak_mem_reserved_gb={max_res_gb:.3f} "
+                    f"global_batch_size={gbs} "
+                    f"seq_length={int(round(mean_aligned))} "
+                    f"active_seq_length_mean={mean_active:.1f} "
+                    f"attn_density_mean={mean_density:.5f} "
+                    f"measured_steps={len(step_times)} "
+                    f"pack_mode={pack_mode} "
+                    f"precision=bf16",
+                    flush=True,
+                )
         logger.info("Training completed!")
 
 
@@ -511,7 +754,7 @@ def run(args):
     local_rank = int(os.environ.get('LOCAL_RANK', 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
 
-    init_distributed(world_size, local_rank, rank)
+    init_distributed(world_size, local_rank, rank, timeout_minutes=args.nccl_timeout_min)
 
     config.rank = rank
     config.local_rank = local_rank
@@ -519,13 +762,47 @@ def run(args):
 
     if args.save_root is not None:
         config.save_root = args.save_root
+    if args.pretrained_path is not None:
+        config.wan22_pretrained_model_name_or_path = os.path.abspath(args.pretrained_path)
+    if args.dataset_path is not None:
+        config.dataset_path = os.path.abspath(args.dataset_path)
+        config.empty_emb_path = os.path.join(config.dataset_path, 'empty_emb.pt')
+    if args.num_steps is not None:
+        config.num_steps = args.num_steps
+    if args.batch_size is not None:
+        config.batch_size = args.batch_size
+    if args.grad_accum_steps is not None:
+        config.gradient_accumulation_steps = args.grad_accum_steps
+    if args.load_worker is not None:
+        config.load_worker = args.load_worker
+    if args.init_worker is not None:
+        config.init_worker = args.init_worker
+    if args.save_interval is not None:
+        config.save_interval = args.save_interval
+    if args.gc_interval is not None:
+        config.gc_interval = args.gc_interval
+    if args.disable_wandb:
+        config.enable_wandb = False
+    config.pack_seq_len = args.pack_seq_len
+    config.pack_mode = args.pack_mode
+    config.sync_mask = args.sync_mask
+    config.benchmark = args.benchmark
+    config.bench_warmup_steps = args.bench_warmup_steps
 
     if rank == 0:
         logger.info(f"Using config: {args.config_name}")
-        logger.info(f"World size: {world_size}, Local rank: {local_rank}")
+        logger.info(
+            f"World size: {world_size}, Local rank: {local_rank}, "
+            f"pack_seq_len={config.pack_seq_len}, pack_mode={config.pack_mode}, "
+            f"sync_mask={config.sync_mask}, benchmark={config.benchmark}"
+        )
 
-    trainer = Trainer(config)
-    trainer.train()
+    try:
+        trainer = Trainer(config)
+        trainer.train()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def main():
@@ -543,6 +820,27 @@ def main():
         default=None,
         help="Root directory for saving checkpoints",
     )
+    parser.add_argument("--pretrained-path", type=str, default=None)
+    parser.add_argument("--dataset-path", type=str, default=None)
+    parser.add_argument("--num-steps", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--grad-accum-steps", type=int, default=None)
+    parser.add_argument("--load-worker", type=int, default=None)
+    parser.add_argument("--init-worker", type=int, default=None)
+    parser.add_argument("--save-interval", type=int, default=None)
+    parser.add_argument("--gc-interval", type=int, default=None)
+    parser.add_argument("--disable-wandb", action="store_true")
+    parser.add_argument("--pack-seq-len", type=int, default=None)
+    parser.add_argument(
+        "--pack-mode",
+        type=str,
+        choices=["native", "tile", "pad"],
+        default="native",
+    )
+    parser.add_argument("--sync-mask", action="store_true")
+    parser.add_argument("--nccl-timeout-min", type=int, default=30)
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--bench-warmup-steps", type=int, default=5)
 
     args = parser.parse_args()
     run(args)

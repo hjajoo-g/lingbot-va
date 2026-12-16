@@ -45,9 +45,16 @@ def construct_lerobot_multi_processor(config,
         construct_lerobot,
         config=config,
     )
-    repo_list = recursive_find_file(config.dataset_path, 'info.json')
+    repo_list = sorted(recursive_find_file(config.dataset_path, 'info.json'))
     repo_list = [v.split('/meta/info.json')[0] for v in repo_list]
-    with Pool(num_init_worker) as pool:
+    if not repo_list:
+        raise FileNotFoundError(
+            f"No LeRobot datasets (meta/info.json) found under {config.dataset_path}"
+        )
+    workers = min(num_init_worker, len(repo_list))
+    if workers <= 1:
+        return [construct_func(repo) for repo in repo_list]
+    with Pool(workers) as pool:
         datasets_out_lst = pool.map(construct_func, repo_list)
                 
     return datasets_out_lst
@@ -71,8 +78,10 @@ class MultiLatentLeRobotDataset(torch.utils.data.Dataset):
     def __init__(
         self,
         config,
-        num_init_worker=128,
+        num_init_worker=None,
     ):
+        if num_init_worker is None:
+            num_init_worker = getattr(config, 'init_worker', 8)
         self._datasets = construct_lerobot_multi_processor(config, 
                                                            num_init_worker, 
                                                            )
@@ -132,13 +141,20 @@ class LatentLeRobotDataset(LeRobotDataset):
             episodes_stats = [self.meta.episodes_stats[ep_idx] for ep_idx in self.episodes]
             self.stats = aggregate_stats(episodes_stats)
         
-        try:
-            assert all((self.root / fpath).is_file() for fpath in self.get_episodes_file_paths())
-            self.hf_dataset = self.load_hf_dataset()
-        except (AssertionError, FileNotFoundError, NotADirectoryError):
-            self.revision = get_safe_version(self.repo_id, self.revision)
-            self.download_episodes(download_videos)
-            self.hf_dataset = self.load_hf_dataset()
+        # Only require parquet episode files (videos are not read when using cached latents).
+        ep_indices = (
+            self.episodes
+            if self.episodes is not None
+            else list(self.meta.episodes.keys())
+        )
+        data_paths = [self.meta.get_data_file_path(ep_idx) for ep_idx in ep_indices]
+        missing = [str(self.root / p) for p in data_paths if not (self.root / p).is_file()]
+        if missing:
+            raise FileNotFoundError(
+                f"Missing {len(missing)} parquet episode files under {self.root}, "
+                f"e.g. {missing[0]}"
+            )
+        self.hf_dataset = self.load_hf_dataset()
         self.episode_data_index = get_episode_data_index(self.meta.episodes, self.episodes)
         
         self.latent_path = Path(repo_id) / 'latents'
