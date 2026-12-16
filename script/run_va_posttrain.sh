@@ -33,6 +33,10 @@ config_name=${CONFIG_NAME}
 
 ## cmd setting
 export TOKENIZERS_PARALLELISM=false
+rank_filter_args=()
+if [ "${log_rank}" != "all" ] && [ -n "${log_rank}" ]; then
+    rank_filter_args=(--local-ranks-filter="${log_rank}")
+fi
 PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True" TORCHFT_LIGHTHOUSE=${torchft_lighthouse} \
 python -m torch.distributed.run \
     --nnodes=${NNODES} \
@@ -40,6 +44,6 @@ python -m torch.distributed.run \
     --nproc_per_node=${num_gpu} \
     --master_addr=${MASTER_ADDR} \
     --master_port=${master_port} \
-    --local-ranks-filter=${log_rank} \
+    "${rank_filter_args[@]}" \
     --tee 3 \
     -m wan_va.train --config-name ${config_name} $overrides
