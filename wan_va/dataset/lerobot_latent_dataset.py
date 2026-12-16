@@ -141,13 +141,20 @@ class LatentLeRobotDataset(LeRobotDataset):
             episodes_stats = [self.meta.episodes_stats[ep_idx] for ep_idx in self.episodes]
             self.stats = aggregate_stats(episodes_stats)
         
-        try:
-            assert all((self.root / fpath).is_file() for fpath in self.get_episodes_file_paths())
-            self.hf_dataset = self.load_hf_dataset()
-        except (AssertionError, FileNotFoundError, NotADirectoryError):
-            self.revision = get_safe_version(self.repo_id, self.revision)
-            self.download_episodes(download_videos)
-            self.hf_dataset = self.load_hf_dataset()
+        # Only require parquet episode files (videos are not read when using cached latents).
+        ep_indices = (
+            self.episodes
+            if self.episodes is not None
+            else list(self.meta.episodes.keys())
+        )
+        data_paths = [self.meta.get_data_file_path(ep_idx) for ep_idx in ep_indices]
+        missing = [str(self.root / p) for p in data_paths if not (self.root / p).is_file()]
+        if missing:
+            raise FileNotFoundError(
+                f"Missing {len(missing)} parquet episode files under {self.root}, "
+                f"e.g. {missing[0]}"
+            )
+        self.hf_dataset = self.load_hf_dataset()
         self.episode_data_index = get_episode_data_index(self.meta.episodes, self.episodes)
         
         self.latent_path = Path(repo_id) / 'latents'
