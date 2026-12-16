@@ -45,9 +45,16 @@ def construct_lerobot_multi_processor(config,
         construct_lerobot,
         config=config,
     )
-    repo_list = recursive_find_file(config.dataset_path, 'info.json')
+    repo_list = sorted(recursive_find_file(config.dataset_path, 'info.json'))
     repo_list = [v.split('/meta/info.json')[0] for v in repo_list]
-    with Pool(num_init_worker) as pool:
+    if not repo_list:
+        raise FileNotFoundError(
+            f"No LeRobot datasets (meta/info.json) found under {config.dataset_path}"
+        )
+    workers = min(num_init_worker, len(repo_list))
+    if workers <= 1:
+        return [construct_func(repo) for repo in repo_list]
+    with Pool(workers) as pool:
         datasets_out_lst = pool.map(construct_func, repo_list)
                 
     return datasets_out_lst
@@ -71,8 +78,10 @@ class MultiLatentLeRobotDataset(torch.utils.data.Dataset):
     def __init__(
         self,
         config,
-        num_init_worker=128,
+        num_init_worker=None,
     ):
+        if num_init_worker is None:
+            num_init_worker = getattr(config, 'init_worker', 8)
         self._datasets = construct_lerobot_multi_processor(config, 
                                                            num_init_worker, 
                                                            )

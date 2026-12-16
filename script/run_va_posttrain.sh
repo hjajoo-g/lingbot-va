@@ -5,6 +5,9 @@ set -x
 umask 007
  
 NGPU=${NGPU:-"8"}
+NNODES=${NNODES:-"1"}
+NODE_RANK=${NODE_RANK:-"${JOB_COMPLETION_INDEX:-0}"}
+MASTER_ADDR=${MASTER_ADDR:-"127.0.0.1"}
 MASTER_PORT=${MASTER_PORT:-"29501"}
 PORT=${PORT:-"1106"}
 LOG_RANK=${LOG_RANK:-"0"}
@@ -16,10 +19,10 @@ if [ $# -ne 0 ]; then
     overrides="$*"
 fi
 
-export WANDB_API_KEY="your key"
-export WANDB_BASE_URL="your url"
-export WANDB_TEAM_NAME="your team name"
-export WANDB_PROJECT="your project"
+export WANDB_API_KEY="${WANDB_API_KEY:-your key}"
+export WANDB_BASE_URL="${WANDB_BASE_URL:-your url}"
+export WANDB_TEAM_NAME="${WANDB_TEAM_NAME:-your team name}"
+export WANDB_PROJECT="${WANDB_PROJECT:-your project}"
 
 ## node setting
 num_gpu=${NGPU}
@@ -32,8 +35,11 @@ config_name=${CONFIG_NAME}
 export TOKENIZERS_PARALLELISM=false
 PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True" TORCHFT_LIGHTHOUSE=${torchft_lighthouse} \
 python -m torch.distributed.run \
+    --nnodes=${NNODES} \
+    --node_rank=${NODE_RANK} \
     --nproc_per_node=${num_gpu} \
+    --master_addr=${MASTER_ADDR} \
+    --master_port=${master_port} \
     --local-ranks-filter=${log_rank} \
-    --master_port ${master_port} \
     --tee 3 \
     -m wan_va.train --config-name ${config_name} $overrides
