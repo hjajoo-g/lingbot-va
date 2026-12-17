@@ -1,0 +1,175 @@
+# Parameterized multi-node 4x8 = 32x NVIDIA B200 baseline benchmark JobSet with GKE A4 GPUDirect-RDMA (DRA + gIB).
+# Assumes two separate sibling directories staged under /work:
+#   /work/lingbot-va               core-only lingbot-va checkout (b200-baseline)
+#   /work/lingbot_va_b200_bench    this companion benchmark directory
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: lingbot-va-mrdma
+  namespace: default
+spec:
+  spec:
+    devices:
+      requests:
+      - name: req-mrdma
+        exactly:
+          allocationMode: ExactCount
+          count: 8
+          deviceClassName: mrdma.google.com
+---
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: lingbot-va-baseline-4x8
+  namespace: default
+  labels:
+    app: lingbot-va-baseline
+    # kueue.x-k8s.io/queue-name: default  # uncomment if using Kueue
+spec:
+  failurePolicy:
+    maxRestarts: 0
+  network:
+    enableDNSHostnames: true
+    publishNotReadyAddresses: true
+  replicatedJobs:
+  - name: w
+    replicas: 1
+    template:
+      spec:
+        completionMode: Indexed
+        parallelism: 4
+        completions: 4
+        backoffLimit: 0
+        template:
+          metadata:
+            labels:
+              app: lingbot-va-baseline
+            annotations:
+              networking.gke.io/default-interface: eth0
+              kueue.x-k8s.io/podset-preferred-topology: cloud.google.com/gce-topology-block
+          spec:
+            subdomain: lingbot-va-baseline-4x8
+            dnsPolicy: ClusterFirst
+            hostNetwork: false
+            restartPolicy: Never
+            nodeSelector:
+              cloud.google.com/gke-accelerator: nvidia-b200
+            tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+            resourceClaims:
+            - name: rdma
+              resourceClaimTemplateName: lingbot-va-mrdma
+            initContainers:
+            - name: nccl-plugin-installer
+              image: us-docker.pkg.dev/gce-ai-infra/gpudirect-gib/nccl-plugin-gib:v1.1.2
+              command: ["/bin/sh", "-c"]
+              args:
+              - |
+                set -ex
+                /scripts/container_entry.sh install --install-nccl
+                cp -R /var/lib/gib/lib64/. /target/usr/local/gib/lib64
+                cp -R /var/lib/gib/. /target/usr/local/gib
+              volumeMounts:
+              - name: gib
+                mountPath: /target/usr/local/gib
+            containers:
+            - name: trainer
+              image: pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel
+              securityContext:
+                privileged: true
+              command: ["/bin/bash", "-lc"]
+              args:
+              - |
+                set -euo pipefail
+                # Enable GPUDirect-RDMA (gIB) NCCL transport (NEVER disable NCCL_NET_PLUGIN on multi-node!)
+                source /usr/local/gib/scripts/set_nccl_env.sh
+                export LD_LIBRARY_PATH="/usr/local/gib/lib64:/usr/local/nvidia/lib64:${LD_LIBRARY_PATH:-}"
+                export NCCL_CONF_FILE="/usr/local/gib/configs/nccl.a4.conf"
+                export NCCL_TUNER_CONFIG_PATH="/usr/local/gib/configs/tuner_config_a4.txtpb"
+                export NCCL_SOCKET_IFNAME="eth0,eth1"
+                export GLOO_SOCKET_IFNAME="eth0"
+                ulimit -l unlimited 2>/dev/null || true
+                ulimit -n 65536 2>/dev/null || true
+                # Base pytorch:2.9.0-cuda12.8-cudnn9-devel lacks libibverbs1 required by gIB
+                if ! ldconfig -p | grep -q libibverbs.so.1; then
+                  DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
+                    apt-get install -y -qq --no-install-recommends libibverbs1 ibverbs-providers librdmacm1 rdma-core libnl-3-200 libnl-route-3-200
+                fi
+                ldconfig 2>/dev/null || true
+
+                # Wait for rank-0 headless DNS
+                python3 -c "
+                import socket, time, os
+                h, p = os.environ['MASTER_ADDR'], int(os.environ['MASTER_PORT'])
+                for _ in range(90):
+                    try: socket.getaddrinfo(h, p); break
+                    except OSError: time.sleep(2)
+                "
+
+                # Stage core repo (/work/lingbot-va), companion bench (/work/lingbot_va_b200_bench),
+                # pretrained weights, and cached packs into /work before launching:
+                export LINGBOT_VA_ROOT=/work/lingbot-va
+                export PYTHONPATH=/work/lingbot_va_b200_bench
+                NNODES="${NNODES}" NPROC_PER_NODE=8 NODE_RANK="${NODE_RANK}" \
+                MASTER_ADDR="${MASTER_ADDR}" MASTER_PORT="${MASTER_PORT}" \
+                TRAIN_SCRIPT=/work/lingbot_va_b200_bench/benchmark/run_benchmark.py \
+                CONFIG_NAME=robotwin_baseline \
+                SAVE_ROOT=/work/outputs/rt_packed100k_4x8_gbs64 \
+                bash /work/lingbot-va/script/run_va_posttrain_multinode.sh \
+                  --set run_name=rt_4x8_packed100k_detv1_gbs64 \
+                  --set wan22_pretrained_model_name_or_path=/work/models/lingbot-va-base \
+                  --set pack_root=/work/packs/robotwin_clean50 \
+                  --set packing_mode=packed \
+                  --set pack_seq_len=100000 \
+                  --set pad_mode=fixed \
+                  --set pad_to_seq_len=100096 \
+                  --set chunk_window_schedule=det_v1 \
+                  --set seed=42 \
+                  --set gradient_accumulation_steps=2 \
+                  --set num_steps=15 \
+                  --set warmup_steps_bench=3 \
+                  --set run_audit=True
+              env:
+              - name: NODE_RANK
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['batch.kubernetes.io/job-completion-index']
+              - name: MASTER_ADDR
+                value: "lingbot-va-baseline-4x8-w-0-0.lingbot-va-baseline-4x8.default.svc.cluster.local"
+              - name: MASTER_PORT
+                value: "29500"
+              - name: NNODES
+                value: "4"
+              - name: WORLD_SIZE
+                value: "32"
+              - name: PYTORCH_CUDA_ALLOC_CONF
+                value: "expandable_segments:True"
+              - name: OMP_NUM_THREADS
+                value: "16"
+              - name: PYTHONUNBUFFERED
+                value: "1"
+              resources:
+                requests:
+                  nvidia.com/gpu: "8"
+                limits:
+                  nvidia.com/gpu: "8"
+                claims:
+                - name: rdma
+              volumeMounts:
+              - name: gib
+                mountPath: /usr/local/gib
+              - name: dshm
+                mountPath: /dev/shm
+              - name: work
+                mountPath: /work
+            volumes:
+            - name: gib
+              emptyDir: {}
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 256Gi
+            - name: work
+              emptyDir: {}

@@ -1,0 +1,77 @@
+# Parameterized single-node 8x NVIDIA B200 baseline benchmark Job (GKE A4 example).
+# Assumes two separate sibling directories under /work:
+#   /work/lingbot-va               core-only lingbot-va checkout (b200-baseline)
+#   /work/lingbot_va_b200_bench    this companion benchmark directory
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: lingbot-va-baseline-1x8
+  namespace: default
+  labels:
+    app: lingbot-va-baseline
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: lingbot-va-baseline
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        cloud.google.com/gke-accelerator: nvidia-b200
+      tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel
+        command: ["/bin/bash", "-lc"]
+        args:
+        - |
+          set -euo pipefail
+          # Single-node NVLink only (do NOT disable NCCL_NET_PLUGIN on multi-node runs!)
+          export NCCL_NET_PLUGIN=none
+          export NCCL_TUNER_PLUGIN=none
+          export LINGBOT_VA_ROOT=/work/lingbot-va
+          export PYTHONPATH=/work/lingbot_va_b200_bench
+          NNODES=1 NPROC_PER_NODE=8 \
+          TRAIN_SCRIPT=/work/lingbot_va_b200_bench/benchmark/run_benchmark.py \
+          CONFIG_NAME=robotwin_baseline \
+          SAVE_ROOT=/work/outputs/rt_unpacked_1x8 \
+          bash /work/lingbot-va/script/run_va_posttrain_multinode.sh \
+            --set run_name=rt_1x8_unpacked_mod128_detv1 \
+            --set wan22_pretrained_model_name_or_path=/work/models/lingbot-va-base \
+            --set pack_root=/work/packs/robotwin_clean50 \
+            --set packing_mode=unpacked \
+            --set pad_mode=mod128 \
+            --set chunk_window_schedule=det_v1 \
+            --set seed=42 \
+            --set gradient_accumulation_steps=1 \
+            --set num_steps=25 \
+            --set warmup_steps_bench=5
+            # Add --set run_audit=True to enable opt-in integrity audit hooks
+        env:
+        - name: PYTORCH_CUDA_ALLOC_CONF
+          value: "expandable_segments:True"
+        - name: OMP_NUM_THREADS
+          value: "16"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          requests:
+            nvidia.com/gpu: "8"
+          limits:
+            nvidia.com/gpu: "8"
+        volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm
+        - name: work
+          mountPath: /work
+      volumes:
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 256Gi
+      - name: work
+        emptyDir: {}
