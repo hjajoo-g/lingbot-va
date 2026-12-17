@@ -28,8 +28,12 @@ from functools import partial
 
 try:
     from flash_attn_interface import flash_attn_func
-except:
-    from flash_attn import flash_attn_func
+except ImportError:
+    try:
+        from flash_attn import flash_attn_func
+    except ImportError:
+        # Only attn_mode='flashattn' needs flash_attn; training uses 'flex'.
+        flash_attn_func = None
 
 __all__ = ['WanTransformer3DModel']
 
@@ -100,18 +104,30 @@ class FlexAttnFunc(nn.Module):
         window_size,
         patch_size,
         device,
+        clip_frame_counts=None,
     ):
         torch._inductor.config.realize_opcount_threshold = 100
         B, _, L_F, L_H, L_W = latent_shape
         _, _, A_F, A_H, A_W = action_shape
 
-        latent_seq_id = torch.arange(B)[:, None, None, None].\
-            expand(-1, L_F // patch_size[0], L_H // patch_size[1], L_W // patch_size[2]).flatten()
-        action_seq_id = torch.arange(B)[:, None, None, None].expand(-1, A_F, A_H, A_W).flatten()
+        if clip_frame_counts is not None:
+            # Variable-length packed episodes concatenated along frame dim with B == 1.
+            assert B == 1 and sum(clip_frame_counts) == L_F == A_F
+            lpf = (L_H // patch_size[1]) * (L_W // patch_size[2])
+            apf = A_H * A_W
+            num_clips = len(clip_frame_counts)
+            latent_seq_id = torch.cat([torch.full((int(f) * lpf,), i, dtype=torch.long) for i, f in enumerate(clip_frame_counts)])
+            action_seq_id = torch.cat([torch.full((int(f) * apf,), i, dtype=torch.long) for i, f in enumerate(clip_frame_counts)])
+            latent_frame_id = torch.cat([torch.arange(int(f), dtype=torch.long).repeat_interleave(lpf) for f in clip_frame_counts])
+            action_frame_id = torch.cat([torch.arange(int(f), dtype=torch.long).repeat_interleave(apf) for f in clip_frame_counts])
+        else:
+            num_clips = B
+            latent_seq_id = torch.arange(B)[:, None, None, None].\
+                expand(-1, L_F // patch_size[0], L_H // patch_size[1], L_W // patch_size[2]).flatten()
+            action_seq_id = torch.arange(B)[:, None, None, None].expand(-1, A_F, A_H, A_W).flatten()
+            latent_frame_id = torch.arange(L_F)[None, :, None, None].expand(B, -1, L_H // patch_size[1], L_W // patch_size[2])[None].flatten()
+            action_frame_id = torch.arange(A_F)[None, :, None, None].expand(B, -1, A_H, A_W)[None].flatten()
         seq_ids = torch.cat([latent_seq_id] * 2 + [action_seq_id] * 2)
-
-        latent_frame_id = torch.arange(L_F)[None, :, None, None].expand(B, -1, L_H // patch_size[1], L_W // patch_size[2])[None].flatten()
-        action_frame_id = torch.arange(A_F)[None, :, None, None].expand(B, -1, A_H, A_W)[None].flatten()
         frame_ids = torch.cat([latent_frame_id // chunk_size * 2] * 2 + [action_frame_id // chunk_size * 2 + 1] * 2)
 
         noise_ids = torch.cat(
@@ -133,7 +149,7 @@ class FlexAttnFunc(nn.Module):
             )
         FlexAttnFunc.attention_mask = block_mask
 
-        text_seq_ids = torch.arange(B)[:, None].expand(-1, 512).flatten()
+        text_seq_ids = torch.arange(num_clips)[:, None].expand(-1, 512).flatten()
         mask_mod_cross = FlexAttnFunc._get_cross_mask_mod(seq_ids.long().to(device), text_seq_ids.long().to(device))
         block_mask_cross = FlexAttnFunc.compiled_create_block_mask(
                 mask_mod_cross, 1, 1, len(seq_ids), len(text_seq_ids), device=device, _compile=True
@@ -750,7 +766,13 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         timestep_proj = torch.cat([latent_timestep_proj, action_timestep_proj], dim=1)
 
         total_length = hidden_states.shape[1]
-        padded_length = (128 - total_length % 128) % 128
+        target_seq_len = input_dict.get('target_seq_len', None)
+        if target_seq_len is not None:
+            aligned_target = ((int(target_seq_len) + 127) // 128) * 128
+            assert aligned_target >= total_length, f"target_seq_len={aligned_target} < total_length={total_length}"
+            padded_length = aligned_target - total_length
+        else:
+            padded_length = (128 - total_length % 128) % 128
         hidden_states = F.pad(hidden_states, (0, 0, 0, padded_length))
         rotary_emb = F.pad(rotary_emb, (0, 0, 0, 0, 0, padded_length))
         temb = F.pad(temb, (0, 0, 0, padded_length))
@@ -768,7 +790,8 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                                input_dict["chunk_size"],
                                window_size=input_dict['window_size'],
                                patch_size=self.patch_size,
-                               device=hidden_states.device
+                               device=hidden_states.device,
+                               clip_frame_counts=input_dict.get('clip_frame_counts', None),
                                )
 
         for block in self.blocks:

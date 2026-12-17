@@ -3,7 +3,6 @@ import argparse
 import os
 import sys
 from pathlib import Path
-import wandb
 
 import torch
 import torch.distributed as dist
@@ -43,13 +42,15 @@ from utils import (
     FlowMatchScheduler
 )
 
-from dataset import MultiLatentLeRobotDataset
+from dataset import MultiLatentLeRobotDataset, PackDataset, pack_collate
+from dataset.pack_dataset import load_empty_emb
 import gc
 
 
 class Trainer:
     def __init__(self, config):
         if config.enable_wandb and config.rank == 0:
+            import wandb
             wandb.login(host=os.environ['WANDB_BASE_URL'], key=os.environ['WANDB_API_KEY'])
             self.wandb = wandb
             self.wandb.init(
@@ -81,12 +82,7 @@ class Trainer:
         else:
             transformer_path = os.path.join(config.wan22_pretrained_model_name_or_path, 'transformer')
 
-        self.transformer = load_transformer(
-            transformer_path,
-            torch_dtype=torch.float32,
-            torch_device='cpu',
-            attn_mode="flex"
-        )
+        self.transformer = self._load_model(transformer_path)
 
         logger.info("Setting up activation checkpointing ...")
         apply_ac(self.transformer)
@@ -119,20 +115,19 @@ class Trainer:
 
         # Setup dataloaders
         logger.info("Setting up datasets...")
-        train_dataset = MultiLatentLeRobotDataset(config=config)
-        train_sampler = DistributedSampler(
-            train_dataset,
-            num_replicas=config.world_size,
-            rank=config.rank,
-            shuffle=True,
-            seed=42
-        ) if config.world_size > 1 else None
+        self.empty_emb = None
+        self.pad_to_seq_len = getattr(config, 'pad_to_seq_len', None)
+        self.train_dataset, collate_fn = self._build_dataset(config)
+        train_sampler = self._build_sampler(self.train_dataset, config)
         self.train_loader = DataLoader(
-            train_dataset,
+            self.train_dataset,
             batch_size=config.batch_size,
             shuffle=(train_sampler is None), 
             num_workers=config.load_worker,
             sampler=train_sampler,
+            collate_fn=collate_fn,
+            pin_memory=True,
+            persistent_workers=(config.load_worker > 0),
         )
 
         self.train_scheduler_latent = FlowMatchScheduler(shift=self.config.snr_shift, sigma_min=0.0, extra_one_step=True)
@@ -147,6 +142,53 @@ class Trainer:
         self.train_loader_iter = None
         # if hasattr(config, 'resume_from') and config.resume_from:
         #     self._load_training_state(config.resume_from)
+
+    def _load_model(self, transformer_path):
+        return load_transformer(
+            transformer_path,
+            torch_dtype=torch.float32,
+            torch_device='cpu',
+            attn_mode=getattr(self.config, 'attn_mode', 'flex'),
+        )
+
+    def _build_dataset(self, config):
+        pack_root = getattr(config, 'pack_root', None)
+        if getattr(config, 'data_source', 'pack' if pack_root else 'lerobot') == 'pack':
+            self.empty_emb = load_empty_emb(pack_root)
+            ds = PackDataset(
+                root=pack_root,
+                split=getattr(config, 'pack_split', 'train'),
+                manifest=getattr(config, 'pack_manifest', 'MANIFEST.jsonl'),
+                packing_mode=getattr(config, 'packing_mode', 'unpacked'),
+                pack_seq_len=getattr(config, 'pack_seq_len', None),
+                pack_seed=int(getattr(config, 'seed', 42)),
+                pack_min_packs=int(getattr(config, 'pack_min_packs', 256)),
+                patch_size=self.patch_size,
+                bucket_filter=getattr(config, 'bucket_filter', None),
+            )
+            return ds, pack_collate
+        if MultiLatentLeRobotDataset is None:
+            raise ImportError("lerobot is required for LeRobot datasets; pass --pack-root for cached packs.")
+        return MultiLatentLeRobotDataset(config=config), None
+
+    def _build_sampler(self, dataset, config):
+        return DistributedSampler(
+            dataset,
+            num_replicas=config.world_size,
+            rank=config.rank,
+            shuffle=True,
+            seed=int(getattr(config, 'seed', 42)),
+        ) if config.world_size > 1 else None
+
+    def _sample_timestep_id(self, batch_size, generator=None, min_timestep_bd=0.0, max_timestep_bd=1.0, num_train_timesteps=1000):
+        return sample_timestep_id(batch_size=batch_size, min_timestep_bd=min_timestep_bd,
+                                  max_timestep_bd=max_timestep_bd, num_train_timesteps=num_train_timesteps)
+
+    def _draw_chunk_window(self):
+        return torch.randint(1, 5, (1,)).item(), torch.randint(4, 65, (1,)).item()
+
+    def _resolve_target_seq_len(self, unpadded_L):
+        return int(self.pad_to_seq_len) if self.pad_to_seq_len is not None else None
     
     def _get_next_batch(self):
         """Get next batch from iterator, reset if epoch is finished."""
@@ -165,11 +207,18 @@ class Trainer:
         return batch
 
     @torch.no_grad()
-    def _add_noise(self, latent, train_scheduler, action_mask=False, action_mode=False, noisy_cond_prob=0.):
+    def _add_noise(self, latent, train_scheduler, action_mask=None, action_mode=False, noisy_cond_prob=0., generator=None, clip_frame_counts=None):
+        if clip_frame_counts is not None and len(clip_frame_counts) > 1:
+            # Reset RoPE grid_id and noise timesteps independently for each packed episode.
+            lat_splits = torch.split(latent, clip_frame_counts, dim=2)
+            msk_splits = torch.split(action_mask, clip_frame_counts, dim=2) if action_mask is not None else [None] * len(clip_frame_counts)
+            parts = [self._add_noise(ls, train_scheduler, ms, action_mode, noisy_cond_prob, generator) for ls, ms in zip(lat_splits, msk_splits)]
+            return {k: torch.cat([p[k] for p in parts], dim=1 if k.endswith('timesteps') else 2) for k in parts[0]}
+
         B, C, F, H, W = latent.shape
 
-        timestep_ids = sample_timestep_id(batch_size=F, num_train_timesteps=train_scheduler.num_train_timesteps)
-        noise = torch.zeros_like(latent).normal_()
+        timestep_ids = self._sample_timestep_id(batch_size=F, generator=generator, num_train_timesteps=train_scheduler.num_train_timesteps)
+        noise = torch.randn(latent.shape, dtype=latent.dtype, generator=generator).to(self.device) if generator is not None else torch.zeros_like(latent).normal_()
         timesteps = train_scheduler.timesteps[timestep_ids].to(device=self.device)
         noisy_latents =train_scheduler.add_noise(latent, noise, timesteps, t_dim=2)
         targets =train_scheduler.training_target(latent, noise, timesteps)
@@ -189,23 +238,24 @@ class Trainer:
         ).to(self.device)  # shape: [4, seq_len]
         latent_grid_id = latent_grid_id[None].repeat(B, 1, 1)
 
-        if torch.rand(1).item() < noisy_cond_prob:
-            cond_timestep_ids = sample_timestep_id(
+        if torch.rand(1, generator=generator).item() < noisy_cond_prob:
+            cond_timestep_ids = self._sample_timestep_id(
                     batch_size=F,
+                    generator=generator,
                     min_timestep_bd=0.5, 
                     max_timestep_bd=1.0, 
                     num_train_timesteps=train_scheduler.num_train_timesteps,
                 )
-            noise = torch.zeros_like(latent).normal_()
+            noise = torch.randn(latent.shape, dtype=latent.dtype, generator=generator).to(self.device) if generator is not None else torch.zeros_like(latent).normal_()
             cond_timesteps = train_scheduler.timesteps[cond_timestep_ids].to(device=self.device)
             latent = train_scheduler.add_noise(latent, noise, cond_timesteps, t_dim=2)
         else:
             cond_timesteps = torch.zeros_like(timesteps)
 
         if action_mask is not None:
-            noisy_latents *= action_mask.float()
-            targets *= action_mask.float()
-            latent *= action_mask.float()
+            noisy_latents = noisy_latents * action_mask.float()
+            targets = targets * action_mask.float()
+            latent = latent * action_mask.float()
 
         return dict(
             timesteps=timesteps[None].repeat(B, 1),
@@ -217,40 +267,60 @@ class Trainer:
         )
 
     @torch.no_grad()
-    def _prepare_input_dict(self, batch_dict):
+    def _prepare_input_dict(self, batch_dict, generator=None):
         """Prepare input dict following infer code pattern from wan_va_server.py."""
-        # Generate grid_id following infer code (no batch dimension yet)
-        # For action mode: get_mesh_id(shape[-3], shape[-2], shape[-1], t=1, f_w=1, f_shift, action=True)
+        clip_frame_counts = batch_dict.get('clip_frame_counts', None)
+        text_emb = batch_dict['text_emb']
+        if self.empty_emb is not None:
+            drop = torch.rand(text_emb.shape[0], generator=generator) < self.config.cfg_prob
+            text_emb = torch.where(
+                drop.to(self.device)[:, None, None],
+                self.empty_emb.to(device=self.device, dtype=text_emb.dtype)[None],
+                text_emb,
+            )
+
         latent_dict = self._add_noise(
             latent=batch_dict['latents'], 
             train_scheduler=self.train_scheduler_latent, 
             action_mask=None, 
             action_mode=False,
-            noisy_cond_prob=0.5)
+            noisy_cond_prob=0.5,
+            generator=generator,
+            clip_frame_counts=clip_frame_counts)
         
         action_dict = self._add_noise(
             latent=batch_dict['actions'], 
             train_scheduler=self.train_scheduler_action, 
             action_mask=batch_dict['actions_mask'], 
             action_mode=True,
-            noisy_cond_prob=0.0)
+            noisy_cond_prob=0.0,
+            generator=generator,
+            clip_frame_counts=clip_frame_counts)
 
-        latent_dict['text_emb'] = batch_dict['text_emb']
-        action_dict['text_emb'] = batch_dict['text_emb']
+        latent_dict['text_emb'] = text_emb
+        action_dict['text_emb'] = text_emb
         action_dict['actions_mask'] = batch_dict['actions_mask']
+
+        B, _, L_F, L_H, L_W = batch_dict['latents'].shape
+        _, _, _, A_H, A_W = batch_dict['actions'].shape
+        unpadded_L = 2 * B * L_F * ((L_H // self.patch_size[1]) * (L_W // self.patch_size[2]) + A_H * A_W)
+        chunk_size, window_size = self._draw_chunk_window()
 
         input_dict = {
             'latent_dict': latent_dict,
             'action_dict': action_dict,
-            'chunk_size': torch.randint(1, 5, (1,)).item(),
-            'window_size': torch.randint(4, 65, (1,)).item(),
+            'chunk_size': chunk_size,
+            'window_size': window_size,
+            'clip_frame_counts': clip_frame_counts,
+            'target_seq_len': self._resolve_target_seq_len(unpadded_L),
         }
         return input_dict
 
     def convert_input_format(self, input_dict):
         """Convert input dict to match transformer input format if needed."""
         for key, value in input_dict.items():
-            input_dict[key] = value.to(self.device)#.to(self.dtype)
+            if torch.is_tensor(value):
+                input_dict[key] = value.to(self.device, non_blocking=True)
         return input_dict
 
     def compute_loss(self,
@@ -519,6 +589,19 @@ def run(args):
 
     if args.save_root is not None:
         config.save_root = args.save_root
+    for attr, cfg_key in (
+        ('pretrained_path', 'wan22_pretrained_model_name_or_path'),
+        ('pack_root', 'pack_root'),
+        ('packing_mode', 'packing_mode'),
+        ('pack_seq_len', 'pack_seq_len'),
+        ('pad_to_seq_len', 'pad_to_seq_len'),
+        ('num_steps', 'num_steps'),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            config[cfg_key] = val
+    if getattr(args, 'no_wandb', False):
+        config.enable_wandb = False
 
     if rank == 0:
         logger.info(f"Using config: {args.config_name}")
@@ -526,6 +609,8 @@ def run(args):
 
     trainer = Trainer(config)
     trainer.train()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 def main():
@@ -543,6 +628,13 @@ def main():
         default=None,
         help="Root directory for saving checkpoints",
     )
+    parser.add_argument("--pretrained-path", type=str, default=None, help="Pretrained model root dir")
+    parser.add_argument("--pack-root", type=str, default=None, help="Cached safetensors pack root dir")
+    parser.add_argument("--packing-mode", type=str, default=None, choices=["unpacked", "packed"])
+    parser.add_argument("--pack-seq-len", type=int, default=None, help="Target token cap for packed mode")
+    parser.add_argument("--pad-to-seq-len", type=int, default=None, help="Optional fixed sequence pad length")
+    parser.add_argument("--num-steps", type=int, default=None, help="Override total optimizer steps")
+    parser.add_argument("--no-wandb", action="store_true", help="Disable WandB logging")
 
     args = parser.parse_args()
     run(args)

@@ -1,0 +1,14 @@
+# Baseline training dependencies on top of pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel
+diffusers==0.36.0
+transformers==4.55.2
+accelerate==1.10.1
+einops
+easydict
+safetensors
+scipy
+pyarrow
+tqdm
+huggingface_hub>=0.34,<1.0
+websockets
+msgpack
+ftfy
