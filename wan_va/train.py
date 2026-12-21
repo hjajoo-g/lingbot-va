@@ -128,6 +128,14 @@ class Trainer:
 
         # Setup dataloaders
         logger.info("Setting up datasets...")
+        pack_mode = getattr(config, 'pack_mode', 'native')
+        pack_seq_len = getattr(config, 'pack_seq_len', None)
+        if pack_mode == 'pack':
+            if pack_seq_len is None or pack_seq_len < 1:
+                raise ValueError(f"pack_mode='pack' requires pack_seq_len > 0, got {pack_seq_len!r}")
+            if config.batch_size != 1:
+                raise ValueError(f"pack_mode='pack' requires batch_size == 1, got {config.batch_size}")
+
         dataset_kwargs = {}
         init_worker = getattr(config, 'init_worker', None)
         if init_worker is not None:
@@ -142,12 +150,18 @@ class Trainer:
             shuffle=True,
             seed=42
         ) if config.world_size > 1 else None
+        loader_kwargs = {}
+        if config.load_worker > 0:
+            loader_kwargs['persistent_workers'] = True
+            if pack_mode == 'pack':
+                loader_kwargs['prefetch_factor'] = 8
         self.train_loader = DataLoader(
             train_dataset,
             batch_size=config.batch_size,
             shuffle=(train_sampler is None), 
             num_workers=config.load_worker,
             sampler=train_sampler,
+            **loader_kwargs,
         )
 
         self.train_scheduler_latent = FlowMatchScheduler(shift=self.config.snr_shift, sigma_min=0.0, extra_one_step=True)
@@ -161,11 +175,12 @@ class Trainer:
 
         self.gradient_accumulation_steps = getattr(config, 'gradient_accumulation_steps', 1)
         self.train_loader_iter = None
+        self._pending_episode = None
         # if hasattr(config, 'resume_from') and config.resume_from:
         #     self._load_training_state(config.resume_from)
     
-    def _get_next_batch(self):
-        """Get next batch from iterator, reset if epoch is finished."""
+    def _get_next_episode(self):
+        """Get next single batch from iterator, resetting if epoch finishes."""
         if self.train_loader_iter is None:
             self.train_loader_iter = iter(self.train_loader)
         
@@ -180,8 +195,93 @@ class Trainer:
         
         return batch
 
+    def _pack_episodes(self, pack_seq_len):
+        """Pack distinct real episodes greedily up to pack_seq_len without repeating."""
+        patch_f, patch_h, patch_w = self.patch_size
+        if patch_f != 1:
+            raise ValueError(f"Expected patch_f == 1 for temporal packing, got {patch_f}")
+
+        clips = []
+        acc_toks = 0
+        max_scans = max(len(self.train_loader) + 1, 64)
+        scanned = 0
+        while scanned < max_scans:
+            if self._pending_episode is not None:
+                ep = self._pending_episode
+                self._pending_episode = None
+            else:
+                ep = self._get_next_episode()
+            scanned += 1
+
+            ep_lat = ep['latents']
+            ep_act = ep['actions']
+            _, _, ep_L_F, ep_L_H, ep_L_W = ep_lat.shape
+            _, _, ep_A_F, ep_A_H, ep_A_W = ep_act.shape
+            if ep_L_F != ep_A_F:
+                raise ValueError(f"Latent frames ({ep_L_F}) != action frames ({ep_A_F})")
+            toks_per_frame = 2 * ((ep_L_H // patch_h) * (ep_L_W // patch_w) + ep_A_H * ep_A_W)
+            ep_toks = ep_L_F * toks_per_frame
+
+            if ep_toks > pack_seq_len:
+                continue
+            if clips and acc_toks + ep_toks > pack_seq_len:
+                self._pending_episode = ep
+                break
+            clips.append(ep)
+            acc_toks += ep_toks
+
+        if not clips:
+            raise ValueError(f"No episodes fit within pack_seq_len={pack_seq_len}")
+
+        text_embs = []
+        for ep in clips:
+            te = ep['text_emb']
+            while te.ndim > 2 and te.shape[0] == 1:
+                te = te.squeeze(0)
+            if te.ndim != 2:
+                raise ValueError(f"Expected 2D text_emb per episode, got {te.shape}")
+            text_embs.append(te)
+
+        return {
+            'latents': torch.cat([c['latents'] for c in clips], dim=2),
+            'actions': torch.cat([c['actions'] for c in clips], dim=2),
+            'actions_mask': torch.cat([c['actions_mask'] for c in clips], dim=2),
+            'text_emb': torch.stack(text_embs, dim=0),
+            'clip_frame_counts': [int(c['latents'].shape[2]) for c in clips],
+        }
+
+    def _get_next_batch(self):
+        """Get next batch, packing multiple episodes when pack_mode == 'pack'."""
+        if getattr(self.config, 'pack_mode', 'native') == 'pack':
+            return self._pack_episodes(self.config.pack_seq_len)
+        return self._get_next_episode()
+
     @torch.no_grad()
-    def _add_noise(self, latent, train_scheduler, action_mask=False, action_mode=False, noisy_cond_prob=0.):
+    def _add_noise(self, latent, train_scheduler, action_mask=False, action_mode=False, noisy_cond_prob=0., clip_frame_counts=None):
+        if clip_frame_counts is not None and len(clip_frame_counts) > 1:
+            # Reset RoPE grid_id and noise timesteps independently for each packed episode.
+            lat_splits = torch.split(latent, clip_frame_counts, dim=2)
+            has_mask = torch.is_tensor(action_mask)
+            msk_splits = (
+                torch.split(action_mask, clip_frame_counts, dim=2)
+                if has_mask
+                else [action_mask] * len(clip_frame_counts)
+            )
+            parts = [
+                self._add_noise(
+                    ls,
+                    train_scheduler,
+                    action_mask=ms,
+                    action_mode=action_mode,
+                    noisy_cond_prob=noisy_cond_prob,
+                )
+                for ls, ms in zip(lat_splits, msk_splits)
+            ]
+            return {
+                k: torch.cat([p[k] for p in parts], dim=1 if k.endswith('timesteps') else 2)
+                for k in parts[0]
+            }
+
         B, C, F, H, W = latent.shape
 
         timestep_ids = sample_timestep_id(batch_size=F, num_train_timesteps=train_scheduler.num_train_timesteps)
@@ -234,7 +334,7 @@ class Trainer:
 
     @torch.no_grad()
     def _apply_pack_seq_len(self, batch_dict):
-        """Enforce PACK_SEQ_LEN (total concatenated noisy+clean tokens) per sample."""
+        """Compute active/aligned token counts and validate PACK_SEQ_LEN bounds."""
         pack_seq_len = getattr(self.config, 'pack_seq_len', None)
         pack_mode = getattr(self.config, 'pack_mode', 'native')
         latents = batch_dict['latents']
@@ -250,35 +350,28 @@ class Trainer:
             raise ValueError(f"Latent frames ({L_F}) != action frames ({A_F})")
 
         toks_per_frame = 2 * B * ((L_H // patch_h) * (L_W // patch_w) + A_H * A_W)
-        if pack_seq_len is not None and pack_mode != 'native':
+        if pack_seq_len is not None and pack_mode == 'pad':
             max_frames = pack_seq_len // toks_per_frame
             if max_frames < 1:
                 raise ValueError(
                     f"pack_seq_len={pack_seq_len} is smaller than 1 frame ({toks_per_frame} tokens)"
                 )
-            if pack_mode == 'tile':
-                if L_F < max_frames:
-                    reps = (max_frames + L_F - 1) // L_F
-                    latents = latents.repeat(1, 1, reps, 1, 1)[:, :, :max_frames]
-                    actions = actions.repeat(1, 1, reps, 1, 1)[:, :, :max_frames]
-                    actions_mask = actions_mask.repeat(1, 1, reps, 1, 1)[:, :, :max_frames]
-                elif L_F > max_frames:
-                    latents = latents[:, :, :max_frames]
-                    actions = actions[:, :, :max_frames]
-                    actions_mask = actions_mask[:, :, :max_frames]
-            elif pack_mode == 'pad':
-                if L_F > max_frames:
-                    latents = latents[:, :, :max_frames]
-                    actions = actions[:, :, :max_frames]
-                    actions_mask = actions_mask[:, :, :max_frames]
-            else:
-                raise ValueError(f"Unknown pack_mode={pack_mode}")
-            batch_dict['latents'] = latents
-            batch_dict['actions'] = actions
-            batch_dict['actions_mask'] = actions_mask
+            if L_F > max_frames:
+                latents = latents[:, :, :max_frames]
+                actions = actions[:, :, :max_frames]
+                actions_mask = actions_mask[:, :, :max_frames]
+                L_F = max_frames
+                batch_dict['latents'] = latents
+                batch_dict['actions'] = actions
+                batch_dict['actions_mask'] = actions_mask
+        elif pack_mode == 'pack' and pack_seq_len is not None:
+            if L_F * toks_per_frame > pack_seq_len:
+                raise ValueError(
+                    f"Packed tokens ({L_F * toks_per_frame}) exceed pack_seq_len={pack_seq_len}"
+                )
 
-        active_tokens = latents.shape[2] * toks_per_frame
-        use_pack = pack_seq_len is not None and pack_mode in ('tile', 'pad')
+        active_tokens = L_F * toks_per_frame
+        use_pack = pack_seq_len is not None and pack_mode in ('pack', 'pad')
         target_tokens = pack_seq_len if use_pack else active_tokens
         aligned_tokens = ((target_tokens + 127) // 128) * 128
         return active_tokens, aligned_tokens, (pack_seq_len if use_pack else None)
@@ -288,19 +381,22 @@ class Trainer:
         """Prepare input dict following infer code pattern from wan_va_server.py."""
         # Generate grid_id following infer code (no batch dimension yet)
         # For action mode: get_mesh_id(shape[-3], shape[-2], shape[-1], t=1, f_w=1, f_shift, action=True)
+        clip_frame_counts = batch_dict.get('clip_frame_counts', None)
         latent_dict = self._add_noise(
             latent=batch_dict['latents'], 
             train_scheduler=self.train_scheduler_latent, 
             action_mask=None, 
             action_mode=False,
-            noisy_cond_prob=0.5)
+            noisy_cond_prob=0.5,
+            clip_frame_counts=clip_frame_counts)
         
         action_dict = self._add_noise(
             latent=batch_dict['actions'], 
             train_scheduler=self.train_scheduler_action, 
             action_mask=batch_dict['actions_mask'], 
             action_mode=True,
-            noisy_cond_prob=0.0)
+            noisy_cond_prob=0.0,
+            clip_frame_counts=clip_frame_counts)
 
         latent_dict['text_emb'] = batch_dict['text_emb']
         action_dict['text_emb'] = batch_dict['text_emb']
@@ -311,13 +407,15 @@ class Trainer:
             'action_dict': action_dict,
             'chunk_size': torch.randint(1, 5, (1,)).item(),
             'window_size': torch.randint(4, 65, (1,)).item(),
+            'clip_frame_counts': clip_frame_counts,
         }
         return input_dict
 
     def convert_input_format(self, input_dict):
-        """Convert input dict to match transformer input format if needed."""
+        """Convert tensor entries in input dict to the target device."""
         for key, value in input_dict.items():
-            input_dict[key] = value.to(self.device)#.to(self.dtype)
+            if torch.is_tensor(value):
+                input_dict[key] = value.to(self.device)
         return input_dict
 
     def compute_loss(self,
@@ -371,12 +469,14 @@ class Trainer:
                 )
             except Exception:
                 attn_density = -1.0
+        clip_frame_counts = input_dict.get('clip_frame_counts')
         return {
             'active_tokens': active_tokens,
             'aligned_tokens': aligned_tokens,
             'chunk_size': input_dict['chunk_size'],
             'window_size': input_dict['window_size'],
             'attn_density': attn_density,
+            'num_clips': len(clip_frame_counts) if clip_frame_counts else 1,
         }
 
     def _train_step(self, batch, batch_idx):
@@ -562,6 +662,7 @@ class Trainer:
         active_tok_list = []
         aligned_tok_list = []
         density_list = []
+        clips_list = []
 
         self.optimizer.zero_grad()
         accumulated_latent_losses = []
@@ -571,6 +672,7 @@ class Trainer:
         acc_flops_pad = 0.0
         acc_flops_active = 0.0
         acc_density = []
+        acc_clips = []
         acc_data_time = 0.0
         step_in_accumulation = 0
         step_start_time = None
@@ -600,6 +702,7 @@ class Trainer:
                 acc_active_tokens += bm['active_tokens']
                 acc_aligned_tokens += bm['aligned_tokens']
                 acc_density.append(bm['attn_density'])
+                acc_clips.append(bm['num_clips'])
                 fp, fa = self._estimate_step_flops(
                     bm['aligned_tokens'], bm['active_tokens'], bm['attn_density']
                 )
@@ -631,6 +734,9 @@ class Trainer:
                     mean_density = dist_mean(
                         torch.tensor(sum(acc_density) / max(1, len(acc_density)), device=self.device)
                     ).item()
+                    mean_step_clips = dist_mean(
+                        torch.tensor(sum(acc_clips) / max(1, len(acc_clips)), device=self.device)
+                    ).item()
                     mean_fp = dist_mean(torch.tensor(acc_flops_pad, device=self.device)).item()
                     mean_fa = dist_mean(torch.tensor(acc_flops_active, device=self.device)).item()
                     peak_alloc_gb = torch.cuda.max_memory_allocated(self.device) / (1024 ** 3)
@@ -649,12 +755,13 @@ class Trainer:
                         active_tok_list.append(mean_active)
                         aligned_tok_list.append(mean_aligned)
                         density_list.append(mean_density)
+                        clips_list.append(mean_step_clips)
                     if self.config.rank == 0:
                         phase = "WARMUP" if self.step < bench_warmup else "MEASURED"
                         bm = losses['bench_metrics']
                         logger.info(
                             f"[{phase}] step={self.step:03d} dt={step_dt:.4f}s data={acc_data_time:.4f}s "
-                            f"tok_act={mean_active:.0f} tok_pad={mean_aligned:.0f} "
+                            f"tok_act={mean_active:.0f} tok_pad={mean_aligned:.0f} clips={mean_step_clips:.1f} "
                             f"chunk={bm['chunk_size']} win={bm['window_size']} "
                             f"dens={mean_density:.4f} "
                             f"tflops={mean_fp / step_dt / 1e12:.1f} "
@@ -672,6 +779,7 @@ class Trainer:
                 acc_flops_pad = 0.0
                 acc_flops_active = 0.0
                 acc_density = []
+                acc_clips = []
                 acc_data_time = 0.0
                 step_in_accumulation = 0
 
@@ -722,6 +830,7 @@ class Trainer:
             mean_active = statistics.mean(active_tok_list)
             mean_aligned = statistics.mean(aligned_tok_list)
             mean_density = statistics.mean(density_list)
+            mean_clips = statistics.mean(clips_list)
             max_alloc_gb = dist_max(
                 torch.tensor(torch.cuda.max_memory_allocated(self.device) / (1024 ** 3), device=self.device)
             ).item()
@@ -753,6 +862,7 @@ class Trainer:
                     f"seq_length={int(round(mean_aligned))} "
                     f"active_seq_length_mean={mean_active:.1f} "
                     f"attn_density_mean={mean_density:.5f} "
+                    f"clips_per_pack_mean={mean_clips:.2f} "
                     f"measured_steps={len(step_times)} "
                     f"pack_mode={pack_mode} "
                     f"precision=bf16",
@@ -851,7 +961,7 @@ def main():
     parser.add_argument(
         "--pack-mode",
         type=str,
-        choices=["native", "tile", "pad"],
+        choices=["native", "pack", "pad"],
         default="native",
     )
     parser.add_argument(
