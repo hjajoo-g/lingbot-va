@@ -128,7 +128,13 @@ class Trainer:
 
         # Setup dataloaders
         logger.info("Setting up datasets...")
-        train_dataset = MultiLatentLeRobotDataset(config=config)
+        dataset_kwargs = {}
+        init_worker = getattr(config, 'init_worker', None)
+        if init_worker is not None:
+            dataset_kwargs['num_init_worker'] = init_worker
+        if getattr(config, 'parquet_only', False):
+            dataset_kwargs['parquet_only'] = True
+        train_dataset = MultiLatentLeRobotDataset(config=config, **dataset_kwargs)
         train_sampler = DistributedSampler(
             train_dataset,
             num_replicas=config.world_size,
@@ -280,7 +286,6 @@ class Trainer:
     @torch.no_grad()
     def _prepare_input_dict(self, batch_dict):
         """Prepare input dict following infer code pattern from wan_va_server.py."""
-        active_tokens, aligned_tokens, effective_pack_seq_len = self._apply_pack_seq_len(batch_dict)
         # Generate grid_id following infer code (no batch dimension yet)
         # For action mode: get_mesh_id(shape[-3], shape[-2], shape[-1], t=1, f_w=1, f_shift, action=True)
         latent_dict = self._add_noise(
@@ -301,21 +306,11 @@ class Trainer:
         action_dict['text_emb'] = batch_dict['text_emb']
         action_dict['actions_mask'] = batch_dict['actions_mask']
 
-        chunk_size = torch.randint(1, 5, (1,)).item()
-        window_size = torch.randint(4, 65, (1,)).item()
-        if getattr(self.config, 'sync_mask', False) and dist.is_initialized():
-            mask_params = torch.tensor([chunk_size, window_size], device=self.device, dtype=torch.int64)
-            dist.broadcast(mask_params, src=0)
-            chunk_size, window_size = int(mask_params[0].item()), int(mask_params[1].item())
-
         input_dict = {
             'latent_dict': latent_dict,
             'action_dict': action_dict,
-            'chunk_size': chunk_size,
-            'window_size': window_size,
-            'pack_seq_len': effective_pack_seq_len,
-            '_active_tokens': active_tokens,
-            '_aligned_tokens': aligned_tokens,
+            'chunk_size': torch.randint(1, 5, (1,)).item(),
+            'window_size': torch.randint(4, 65, (1,)).item(),
         }
         return input_dict
 
@@ -366,9 +361,35 @@ class Trainer:
 
         return latent_loss / self.gradient_accumulation_steps, action_loss / self.gradient_accumulation_steps
 
+    def _collect_benchmark_metrics(self, active_tokens, aligned_tokens, input_dict):
+        """Collect per-microbatch sequence and FlexAttention sparsity telemetry."""
+        attn_density = 1.0
+        if FlexAttnFunc.attention_mask is not None:
+            try:
+                attn_density = max(
+                    0.0, 1.0 - float(FlexAttnFunc.attention_mask.sparsity()) / 100.0
+                )
+            except Exception:
+                attn_density = -1.0
+        return {
+            'active_tokens': active_tokens,
+            'aligned_tokens': aligned_tokens,
+            'chunk_size': input_dict['chunk_size'],
+            'window_size': input_dict['window_size'],
+            'attn_density': attn_density,
+        }
+
     def _train_step(self, batch, batch_idx):
         """Train a single batch, returns losses for logging."""
         batch = self.convert_input_format(batch)
+        benchmark = getattr(self.config, 'benchmark', False)
+        pack_seq_len = getattr(self.config, 'pack_seq_len', None)
+        pack_mode = getattr(self.config, 'pack_mode', 'native')
+        if benchmark or (pack_seq_len is not None and pack_mode != 'native'):
+            active_tokens, aligned_tokens, effective_pack_seq_len = self._apply_pack_seq_len(batch)
+        else:
+            active_tokens = aligned_tokens = 0
+            effective_pack_seq_len = None
         input_dict = self._prepare_input_dict(batch)
         
         should_sync = (batch_idx + 1) % self.gradient_accumulation_steps == 0
@@ -378,29 +399,21 @@ class Trainer:
         else:
             self.transformer.set_requires_gradient_sync(True)
 
-        output = self.transformer(input_dict, train_mode=True)
+        output = (
+            self.transformer(input_dict, train_mode=True, pack_seq_len=effective_pack_seq_len)
+            if effective_pack_seq_len is not None
+            else self.transformer(input_dict, train_mode=True)
+        )
         latent_loss, action_loss = self.compute_loss(input_dict, output)
         loss = latent_loss + action_loss
 
         loss.backward()
 
-        losses = {
-            'latent_loss': latent_loss.detach(),
-            'action_loss': action_loss.detach(),
-            'active_tokens': input_dict['_active_tokens'],
-            'aligned_tokens': input_dict['_aligned_tokens'],
-            'chunk_size': input_dict['chunk_size'],
-            'window_size': input_dict['window_size'],
-        }
-        if getattr(self.config, 'benchmark', False) and FlexAttnFunc.attention_mask is not None:
-            try:
-                losses['attn_density'] = max(
-                    0.0, 1.0 - float(FlexAttnFunc.attention_mask.sparsity()) / 100.0
-                )
-            except Exception:
-                losses['attn_density'] = -1.0
-        else:
-            losses['attn_density'] = 1.0
+        losses = {'latent_loss': latent_loss.detach(), 'action_loss': action_loss.detach()}
+        if benchmark:
+            losses['bench_metrics'] = self._collect_benchmark_metrics(
+                active_tokens, aligned_tokens, input_dict
+            )
         
         # Only update weights after accumulating gradients
         if should_sync:
@@ -583,11 +596,12 @@ class Trainer:
             accumulated_latent_losses.append(losses['latent_loss'])
             accumulated_action_losses.append(losses['action_loss'])
             if benchmark:
-                acc_active_tokens += losses['active_tokens']
-                acc_aligned_tokens += losses['aligned_tokens']
-                acc_density.append(losses['attn_density'])
+                bm = losses['bench_metrics']
+                acc_active_tokens += bm['active_tokens']
+                acc_aligned_tokens += bm['aligned_tokens']
+                acc_density.append(bm['attn_density'])
                 fp, fa = self._estimate_step_flops(
-                    losses['aligned_tokens'], losses['active_tokens'], losses['attn_density']
+                    bm['aligned_tokens'], bm['active_tokens'], bm['attn_density']
                 )
                 acc_flops_pad += fp
                 acc_flops_active += fa
@@ -637,10 +651,11 @@ class Trainer:
                         density_list.append(mean_density)
                     if self.config.rank == 0:
                         phase = "WARMUP" if self.step < bench_warmup else "MEASURED"
+                        bm = losses['bench_metrics']
                         logger.info(
                             f"[{phase}] step={self.step:03d} dt={step_dt:.4f}s data={acc_data_time:.4f}s "
                             f"tok_act={mean_active:.0f} tok_pad={mean_aligned:.0f} "
-                            f"chunk={losses['chunk_size']} win={losses['window_size']} "
+                            f"chunk={bm['chunk_size']} win={bm['window_size']} "
                             f"dens={mean_density:.4f} "
                             f"tflops={mean_fp / step_dt / 1e12:.1f} "
                             f"tflops_act={mean_fa / step_dt / 1e12:.1f} "
@@ -785,7 +800,9 @@ def run(args):
         config.enable_wandb = False
     config.pack_seq_len = args.pack_seq_len
     config.pack_mode = args.pack_mode
-    config.sync_mask = args.sync_mask
+    config.parquet_only = (
+        args.parquet_only if args.parquet_only is not None else args.benchmark
+    )
     config.benchmark = args.benchmark
     config.bench_warmup_steps = args.bench_warmup_steps
 
@@ -794,7 +811,7 @@ def run(args):
         logger.info(
             f"World size: {world_size}, Local rank: {local_rank}, "
             f"pack_seq_len={config.pack_seq_len}, pack_mode={config.pack_mode}, "
-            f"sync_mask={config.sync_mask}, benchmark={config.benchmark}"
+            f"parquet_only={config.parquet_only}, benchmark={config.benchmark}"
         )
 
     try:
@@ -837,7 +854,12 @@ def main():
         choices=["native", "tile", "pad"],
         default="native",
     )
-    parser.add_argument("--sync-mask", action="store_true")
+    parser.add_argument(
+        "--parquet-only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Only verify parquet data files in LatentLeRobotDataset (defaults to True when --benchmark is set)",
+    )
     parser.add_argument("--nccl-timeout-min", type=int, default=30)
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--bench-warmup-steps", type=int, default=5)

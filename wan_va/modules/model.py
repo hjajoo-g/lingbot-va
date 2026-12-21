@@ -706,7 +706,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         timestep_proj = timestep_proj.unflatten(2, (6, -1))  # B L 6 C
         return temb, timestep_proj
 
-    def forward_train(self, input_dict):
+    def forward_train(self, input_dict, pack_seq_len=None):
         input_dict['latent_dict']['noisy_latents'] = input_dict['latent_dict']['noisy_latents'].to(torch.bfloat16)
         input_dict['latent_dict']['latent'] = input_dict['latent_dict']['latent'].to(torch.bfloat16)
         input_dict['action_dict']['noisy_latents'] = input_dict['action_dict']['noisy_latents'].to(torch.bfloat16)
@@ -757,17 +757,16 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         timestep_proj = torch.cat([latent_timestep_proj, action_timestep_proj], dim=1)
 
         total_length = hidden_states.shape[1]
-        pack_seq_len = input_dict.get('pack_seq_len', None)
-        target_length = total_length
         if pack_seq_len is not None:
             if total_length > pack_seq_len:
                 raise ValueError(
                     f"Concatenated sequence length {total_length} exceeds "
                     f"pack_seq_len={pack_seq_len}"
                 )
-            target_length = pack_seq_len
-        aligned_length = ((target_length + 127) // 128) * 128
-        padded_length = aligned_length - total_length
+            aligned_length = ((pack_seq_len + 127) // 128) * 128
+            padded_length = aligned_length - total_length
+        else:
+            padded_length = (128 - total_length % 128) % 128
         hidden_states = F.pad(hidden_states, (0, 0, 0, padded_length))
         rotary_emb = F.pad(rotary_emb, (0, 0, 0, 0, 0, padded_length))
         temb = F.pad(temb, (0, 0, 0, padded_length))
@@ -821,6 +820,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         cache_name="pos",
         action_mode=False,
         train_mode=False,
+        pack_seq_len=None,
     ):
         r"""
         Forward pass through the diffusion model
@@ -842,7 +842,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                 List of denoised video tensors with original input shapes [C_out, F, H / 8, W / 8]
         """
         if train_mode:
-            return self.forward_train(input_dict)
+            return self.forward_train(input_dict, pack_seq_len=pack_seq_len)
         if action_mode:  # action input emb
             latent_hidden_states = rearrange(input_dict['noisy_latents'],
                                              'b c f h w -> b (f h w) c')

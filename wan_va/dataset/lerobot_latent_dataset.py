@@ -31,20 +31,25 @@ def recursive_find_file(directory, filename='info.json'):
 def construct_lerobot(
     repo_id,
     config,
+    parquet_only=False,
 ):
     return LatentLeRobotDataset(
         repo_id=repo_id,
         config=config,
+        parquet_only=parquet_only,
     )
 
 def construct_lerobot_multi_processor(config, 
                                       num_init_worker=8,
+                                      parquet_only=False,
                                       ):
     datasets_out_lst = []
     construct_func = partial(
         construct_lerobot,
         config=config,
+        parquet_only=parquet_only,
     )
+    # Sort os.walk output so all nodes build identical dataset indices for DistributedSampler.
     repo_list = sorted(recursive_find_file(config.dataset_path, 'info.json'))
     repo_list = [v.split('/meta/info.json')[0] for v in repo_list]
     if not repo_list:
@@ -78,12 +83,12 @@ class MultiLatentLeRobotDataset(torch.utils.data.Dataset):
     def __init__(
         self,
         config,
-        num_init_worker=None,
+        num_init_worker=128,
+        parquet_only=False,
     ):
-        if num_init_worker is None:
-            num_init_worker = getattr(config, 'init_worker', 8)
         self._datasets = construct_lerobot_multi_processor(config, 
                                                            num_init_worker, 
+                                                           parquet_only=parquet_only,
                                                            )
         self.item_id_to_dataset_id, self.acc_dset_num = (
             self._get_item_id_to_dataset_id()
@@ -119,6 +124,7 @@ class LatentLeRobotDataset(LeRobotDataset):
         self,
         repo_id,
         config=None,
+        parquet_only=False,
     ):
         self.repo_id = repo_id
         self.root = HF_LEROBOT_HOME / repo_id
@@ -141,20 +147,29 @@ class LatentLeRobotDataset(LeRobotDataset):
             episodes_stats = [self.meta.episodes_stats[ep_idx] for ep_idx in self.episodes]
             self.stats = aggregate_stats(episodes_stats)
         
-        # Only require parquet episode files (videos are not read when using cached latents).
-        ep_indices = (
-            self.episodes
-            if self.episodes is not None
-            else list(self.meta.episodes.keys())
-        )
-        data_paths = [self.meta.get_data_file_path(ep_idx) for ep_idx in ep_indices]
-        missing = [str(self.root / p) for p in data_paths if not (self.root / p).is_file()]
-        if missing:
-            raise FileNotFoundError(
-                f"Missing {len(missing)} parquet episode files under {self.root}, "
-                f"e.g. {missing[0]}"
+        if parquet_only:
+            # Only require parquet episode files (videos are not read when using cached latents).
+            ep_indices = (
+                self.episodes
+                if self.episodes is not None
+                else list(self.meta.episodes.keys())
             )
-        self.hf_dataset = self.load_hf_dataset()
+            data_paths = [self.meta.get_data_file_path(ep_idx) for ep_idx in ep_indices]
+            missing = [str(self.root / p) for p in data_paths if not (self.root / p).is_file()]
+            if missing:
+                raise FileNotFoundError(
+                    f"Missing {len(missing)} parquet episode files under {self.root}, "
+                    f"e.g. {missing[0]}"
+                )
+            self.hf_dataset = self.load_hf_dataset()
+        else:
+            try:
+                assert all((self.root / fpath).is_file() for fpath in self.get_episodes_file_paths())
+                self.hf_dataset = self.load_hf_dataset()
+            except (AssertionError, FileNotFoundError, NotADirectoryError):
+                self.revision = get_safe_version(self.repo_id, self.revision)
+                self.download_episodes(download_videos)
+                self.hf_dataset = self.load_hf_dataset()
         self.episode_data_index = get_episode_data_index(self.meta.episodes, self.episodes)
         
         self.latent_path = Path(repo_id) / 'latents'
